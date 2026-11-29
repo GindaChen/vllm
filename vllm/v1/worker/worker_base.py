@@ -23,6 +23,7 @@ from vllm.plugins.live_runtime import get_worker_rpcs
 from vllm.tracing import instrument
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.system_utils import update_environment_variables
+from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.utils import (
     get_supported_kv_cache_layouts,
     record_kv_cache_layout,
@@ -193,6 +194,23 @@ class WorkerBase:
         reset_fn = getattr(self.model_runner, "reset_mm_cache", None)
         if callable(reset_fn):
             reset_fn()
+
+    def reset_encoder_cache(self) -> None:
+        """Reset encoder cache (overridden by workers that maintain one)."""
+
+    def reset_runtime_state(self, seed: int | None = None) -> None:
+        """Reset multimodal/encoder caches and reseed RNG state."""
+        if not envs.VLLM_ENABLE_LIVE_RUNTIME:
+            raise RuntimeError(
+                "Live runtime seams are disabled; set VLLM_ENABLE_LIVE_RUNTIME=1."
+            )
+        self.reset_mm_cache()
+        self.reset_encoder_cache()
+        target_seed = self.model_config.seed if seed is None else seed
+        set_random_seed(
+            target_seed,
+            data_parallel_index=self.parallel_config.data_parallel_index,
+        )
 
     def release_late_interaction_query_cache(self, query_keys: list[str]) -> None:
         release_fn = getattr(
@@ -464,3 +482,12 @@ class WorkerWrapperBase:
             mm_receiver_cache.clear_cache()
 
         self.worker.reset_mm_cache()
+
+    def reset_runtime_state(self, seed: int | None = None) -> None:
+        if not envs.VLLM_ENABLE_LIVE_RUNTIME:
+            raise RuntimeError(
+                "Live runtime seams are disabled; set VLLM_ENABLE_LIVE_RUNTIME=1."
+            )
+        if self.mm_receiver_cache is not None:
+            self.mm_receiver_cache.clear_cache()
+        self.worker.reset_runtime_state(seed=seed)

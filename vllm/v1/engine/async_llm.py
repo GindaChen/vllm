@@ -1389,6 +1389,14 @@ class AsyncLLM(EngineClient):
             method, timeout, args, kwargs
         )
 
+    async def run_in_step_gap(self, hook_name: str, payload: Any = None) -> Any:
+        """Run a registered live-runtime step-gap hook on the engine core."""
+        return await self.engine_core.run_in_step_gap_async(hook_name, payload)
+
+    async def reset_runtime_state(self, seed: int | None = None) -> bool:
+        """Reset prefix/MM/encoder caches and worker RNG state."""
+        return await self.engine_core.reset_runtime_state_async(seed)
+
     async def wait_for_requests_to_drain(self, drain_timeout: int = 300):
         """Wait for all requests to be drained."""
         start_time = time.time()

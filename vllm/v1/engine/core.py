@@ -46,6 +46,8 @@ from vllm.outputs import RequestError
 from vllm.plugins.live_runtime import (
     get_quiesce_hooks,
     get_resume_hooks,
+    get_step_gap_hooks,
+    iter_step_gap_hooks,
 )
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
@@ -1241,6 +1243,59 @@ class EngineCore:
         for hook in get_quiesce_hooks().values():
             hook(self, level)
 
+    def run_in_step_gap(self, hook_name: str, payload: Any = None) -> Any:
+        """Run a registered live-runtime step-gap hook with serializable payload."""
+        if not envs.VLLM_ENABLE_LIVE_RUNTIME:
+            raise RuntimeError(
+                "Live runtime seams are disabled; set VLLM_ENABLE_LIVE_RUNTIME=1."
+            )
+        if not isinstance(hook_name, str):
+            raise TypeError(f"hook_name must be a str, got {type(hook_name).__name__}")
+        hooks = get_step_gap_hooks()
+        if hook_name not in hooks:
+            raise KeyError(f"Unknown live runtime step-gap hook: {hook_name!r}")
+        return hooks[hook_name](self, payload)
+
+    def _drain_one_step(self) -> None:
+        _, model_executed = self.step_fn()
+        self.post_step(model_executed)
+
+    def _drain_batch_queue_if_idle(self) -> None:
+        while not self.scheduler.has_unfinished_requests() and (
+            self.batch_queue or self.deferred_step is not None
+        ):
+            before = (
+                bool(self.scheduler.has_requests()),
+                self.deferred_step is not None,
+                len(self.batch_queue) if self.batch_queue is not None else 0,
+            )
+            self._drain_one_step()
+            after = (
+                bool(self.scheduler.has_requests()),
+                self.deferred_step is not None,
+                len(self.batch_queue) if self.batch_queue is not None else 0,
+            )
+            if after >= before:
+                break
+
+    def reset_runtime_state(self, seed: int | None = None) -> bool:
+        """Reset prefix/MM/encoder caches and worker RNG state."""
+        if not envs.VLLM_ENABLE_LIVE_RUNTIME:
+            raise RuntimeError(
+                "Live runtime seams are disabled; set VLLM_ENABLE_LIVE_RUNTIME=1."
+            )
+        self._drain_batch_queue_if_idle()
+        if self.batch_queue or self.deferred_step is not None:
+            raise RuntimeError(
+                "Cannot reset runtime state while pipeline batches are in flight."
+            )
+        prefix_reset = self.reset_prefix_cache(reset_running_requests=False)
+        if self.mm_receiver_cache is not None:
+            self.mm_receiver_cache.clear_cache()
+        self.scheduler.reset_encoder_cache()
+        self.collective_rpc("reset_runtime_state", kwargs={"seed": seed})
+        return prefix_reset
+
     def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
         """Discard KV cache physical memory. Requires a completed pause
         and all executor memory to be resident. Kept requests are recomputed
@@ -1950,6 +2005,15 @@ class EngineCoreProc(EngineCore):
         while not self.input_queue.empty():
             req = self.input_queue.get_nowait()
             self._handle_client_request(*req)
+
+        if envs.VLLM_ENABLE_LIVE_RUNTIME and (hooks := iter_step_gap_hooks()):
+            for hook in hooks:
+                hook(self, None)
+            if not self._handle_shutdown():
+                raise SystemExit
+
+    def _drain_one_step(self) -> None:
+        self._process_engine_step()
 
     def execute_dummy_batch(self) -> None:
         records = self.model_executor.execute_dummy_batch()

@@ -305,6 +305,14 @@ class EngineClient(ABC):
         """Perform a collective RPC call to the given path."""
         raise NotImplementedError
 
+    async def run_in_step_gap(self, hook_name: str, payload: Any = None) -> Any:
+        """Run a registered live-runtime step-gap hook on the engine core."""
+        raise NotImplementedError
+
+    async def reset_runtime_state(self, seed: int | None = None) -> bool:
+        """Reset prefix/MM/encoder caches and worker RNG state."""
+        raise NotImplementedError
+
     async def compute_weight_checksums(self) -> list[dict[str, str]]:
         """Return rank-qualified weight digests from every worker of every engine."""
         raise NotImplementedError
