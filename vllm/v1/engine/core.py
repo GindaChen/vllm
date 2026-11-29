@@ -43,6 +43,10 @@ from vllm.multimodal.cache import (
     engine_receiver_cache_from_config,
 )
 from vllm.outputs import RequestError
+from vllm.plugins.live_runtime import (
+    get_quiesce_hooks,
+    get_resume_hooks,
+)
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
@@ -1156,12 +1160,30 @@ class EngineCore:
             reset_connector=reset_connector,
         )
         if level < 1:
-            return pause_future
+            if pause_future is None:
+                if envs.VLLM_ENABLE_LIVE_RUNTIME:
+                    self._run_quiesce_hooks(level)
+                return None
+            level0_future = Future[Any]()
+
+            def pause_level0_complete(f: Future):
+                try:
+                    f.result()
+                    if envs.VLLM_ENABLE_LIVE_RUNTIME:
+                        self._run_quiesce_hooks(level)
+                    level0_future.set_result(None)
+                except Exception as e:
+                    level0_future.set_exception(e)
+
+            pause_future.add_done_callback(pause_level0_complete)
+            return level0_future
 
         # Level 1+: Delegate to executor for GPU memory management
         model_executor = self.model_executor
         if pause_future is None:
             model_executor.sleep(level)
+            if envs.VLLM_ENABLE_LIVE_RUNTIME:
+                self._run_quiesce_hooks(level)
             return None
 
         future = Future[Any]()
@@ -1169,7 +1191,10 @@ class EngineCore:
         def pause_complete(f: Future):
             try:
                 f.result()  # propagate any exception
-                future.set_result(model_executor.sleep(level))
+                res = model_executor.sleep(level)
+                if envs.VLLM_ENABLE_LIVE_RUNTIME:
+                    self._run_quiesce_hooks(level)
+                future.set_result(res)
             except Exception as e:
                 future.set_exception(e)
 
@@ -1191,6 +1216,7 @@ class EngineCore:
             raise RuntimeError(
                 f"Cannot wake up while the checkpoint state is {self._checkpoint_state}"
             )
+        requested_tags = list(tags) if tags is not None else None
         if tags is not None and "scheduling" in tags:
             # Remove "scheduling" from tags if there are other tags to process.
             tags = [t for t in tags if t != "scheduling"]
@@ -1206,7 +1232,14 @@ class EngineCore:
         fully_awake = not self.model_executor.is_sleeping
         if fully_awake:
             self.resume_scheduler()
+            if envs.VLLM_ENABLE_LIVE_RUNTIME:
+                for hook in get_resume_hooks().values():
+                    hook(self, requested_tags)
         return fully_awake
+
+    def _run_quiesce_hooks(self, level: int) -> None:
+        for hook in get_quiesce_hooks().values():
+            hook(self, level)
 
     def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
         """Discard KV cache physical memory. Requires a completed pause

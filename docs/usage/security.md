@@ -318,7 +318,7 @@ An attacker who can reach the vLLM HTTP server can:
 - Cache manipulation that can disrupt service
 - Detailed server configuration disclosure
 
-Similarly, never enable profiler endpoints in production.
+Similarly, never enable profiler endpoints in production, and keep `VLLM_ENABLE_LIVE_RUNTIME=0` (its default) in production deployments: enabling `VLLM_ENABLE_LIVE_RUNTIME=1` activates opt-in [live runtime plugin seams](../design/live_runtime_plugins.md) that let `vllm.general_plugins` bind worker RPCs and run engine lifecycle callbacks.
 
 **Be cautious with `--enable-tokenizer-info-endpoint`:** Only enable the `/tokenizer_info` endpoint if you need to expose tokenizer configuration information. This endpoint reveals chat templates and tokenizer settings that may contain sensitive implementation details or prompt engineering strategies.
 
