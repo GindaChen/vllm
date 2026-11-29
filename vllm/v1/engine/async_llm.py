@@ -1389,6 +1389,10 @@ class AsyncLLM(EngineClient):
             method, timeout, args, kwargs
         )
 
+    async def apply_live_config(self, values: dict[str, Any]) -> dict[str, Any]:
+        """Apply bounded scheduler updates between engine steps."""
+        return await self.engine_core.apply_live_config_async(values)
+
     async def run_in_step_gap(self, hook_name: str, payload: Any = None) -> Any:
         """Run a registered live-runtime step-gap hook on the engine core."""
         return await self.engine_core.run_in_step_gap_async(hook_name, payload)

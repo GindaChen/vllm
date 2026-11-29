@@ -44,6 +44,7 @@ from vllm.multimodal.cache import (
 )
 from vllm.outputs import RequestError
 from vllm.plugins.live_runtime import (
+    apply_scheduler_live_config,
     get_quiesce_hooks,
     get_resume_hooks,
     get_step_gap_hooks,
@@ -281,6 +282,8 @@ class EngineCore:
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
         scheduler_config = vllm_config.scheduler_config
+        self._boot_max_num_seqs = scheduler_config.max_num_seqs
+        self._boot_max_num_batched_tokens = scheduler_config.max_num_batched_tokens
         self.async_scheduling = scheduler_config.async_scheduling
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
         # Steps that scheduled tokens; empty schedule() calls don't count.
@@ -1277,6 +1280,27 @@ class EngineCore:
             )
             if after >= before:
                 break
+
+    def apply_live_config(self, values: dict[str, Any]) -> dict[str, Any]:
+        """Apply bounded scheduler updates between engine steps."""
+        if not envs.VLLM_ENABLE_LIVE_RUNTIME:
+            raise RuntimeError(
+                "Live runtime seams are disabled; set VLLM_ENABLE_LIVE_RUNTIME=1."
+            )
+        self._drain_batch_queue_if_idle()
+        if self.batch_queue or self.deferred_step is not None:
+            raise RuntimeError(
+                "Cannot apply live config while pipeline batches are in flight."
+            )
+        if self.is_scheduler_paused():
+            raise RuntimeError("Cannot apply live config while scheduler is paused.")
+        return apply_scheduler_live_config(
+            self.scheduler,
+            self.vllm_config,
+            values,
+            boot_max_seqs=self._boot_max_num_seqs,
+            boot_max_batched_tokens=self._boot_max_num_batched_tokens,
+        )
 
     def reset_runtime_state(self, seed: int | None = None) -> bool:
         """Reset prefix/MM/encoder caches and worker RNG state."""

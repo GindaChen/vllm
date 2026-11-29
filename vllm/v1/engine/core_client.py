@@ -286,6 +286,9 @@ class EngineCoreClient(ABC):
     ) -> list[_R]:
         raise NotImplementedError
 
+    def apply_live_config(self, values: dict[str, Any]) -> dict[str, Any]:
+        raise NotImplementedError
+
     def run_in_step_gap(self, hook_name: str, payload: Any = None) -> Any:
         raise NotImplementedError
 
@@ -391,6 +394,9 @@ class EngineCoreClient(ABC):
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
+        raise NotImplementedError
+
+    async def apply_live_config_async(self, values: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError
 
     async def run_in_step_gap_async(self, hook_name: str, payload: Any = None) -> Any:
@@ -542,6 +548,9 @@ class InprocClient(EngineCoreClient):
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
         return self.engine_core.collective_rpc(method, timeout, args, kwargs)
+
+    def apply_live_config(self, values: dict[str, Any]) -> dict[str, Any]:
+        return self.engine_core.apply_live_config(values)
 
     def run_in_step_gap(self, hook_name: str, payload: Any = None) -> Any:
         return self.engine_core.run_in_step_gap(hook_name, payload)
@@ -1200,6 +1209,9 @@ class SyncMPClient(MPClient):
     ) -> list[_R]:
         return self.call_utility("collective_rpc", method, timeout, args, kwargs)
 
+    def apply_live_config(self, values: dict[str, Any]) -> dict[str, Any]:
+        return self.call_utility("apply_live_config", values)
+
     def run_in_step_gap(self, hook_name: str, payload: Any = None) -> Any:
         return self.call_utility("run_in_step_gap", hook_name, payload)
 
@@ -1528,6 +1540,9 @@ class AsyncMPClient(MPClient):
         return await self.call_utility_async(
             "collective_rpc", method, timeout, args, kwargs
         )
+
+    async def apply_live_config_async(self, values: dict[str, Any]) -> dict[str, Any]:
+        return await self.call_utility_consensus_async("apply_live_config", values)
 
     async def run_in_step_gap_async(self, hook_name: str, payload: Any = None) -> Any:
         return await self.call_utility_async("run_in_step_gap", hook_name, payload)

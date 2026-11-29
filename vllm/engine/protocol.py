@@ -305,6 +305,10 @@ class EngineClient(ABC):
         """Perform a collective RPC call to the given path."""
         raise NotImplementedError
 
+    async def apply_live_config(self, values: dict[str, Any]) -> dict[str, Any]:
+        """Apply bounded scheduler updates between engine steps."""
+        raise NotImplementedError
+
     async def run_in_step_gap(self, hook_name: str, payload: Any = None) -> Any:
         """Run a registered live-runtime step-gap hook on the engine core."""
         raise NotImplementedError

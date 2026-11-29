@@ -62,6 +62,11 @@ Registered worker RPCs bind onto `WorkerWrapperBase` during `init_worker()` when
 `EngineClient` (`AsyncLLM`), `LLMEngine`, `EngineCoreClient`, and `EngineCore` expose live-runtime lifecycle operations over the engine control path:
 
 - `run_in_step_gap(hook_name, payload=None)`: Runs a hook registered with `register_step_gap_hook` between engine steps with a msgpack-serializable payload. Registered step-gap hooks also execute with `payload=None` between steps while polling the input queue.
+- `apply_live_config(values)`: Atomically validates and applies bounded scheduler updates when idle between steps (draining trailing idle lookahead batches and refusing paused or mid-batch states):
+    - `max_num_running_reqs`: integer in `[1, boot_max_num_seqs]` and `>= len(scheduler.running)`.
+    - `max_num_scheduled_tokens`: integer in `[1, boot_max_num_batched_tokens]`, and `>= max_model_len` when chunked prefill is disabled.
+    - `scheduling_policy`: `"fcfs"` or `"priority"`, migrating waiting queues while preserving arrival order when switching back to `"fcfs"`.
+    - Note: in multiprocess mode (`MPClient`), `vllm_config.scheduler_config` is mutated inside each `EngineCore` process; the initial `VllmConfig` snapshot held in `MainProcess` is not mutated, so callers should rely on the dict returned by `apply_live_config()` as the authoritative post-update state.
 - `reset_runtime_state(seed=None)`: Drains any trailing idle lookahead batch in `batch_queue` (refusing active in-flight batches), resets prefix, multimodal, and encoder caches once across engine and workers, and reseeds worker RNGs deterministically.
 
 ## Quiesce and resume hooks

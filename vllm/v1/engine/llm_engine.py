@@ -539,6 +539,10 @@ class LLMEngine:
     ) -> list[_R]:
         return self.engine_core.collective_rpc(method, timeout, args, kwargs)
 
+    def apply_live_config(self, values: dict[str, Any]) -> dict[str, Any]:
+        """Apply bounded scheduler updates between engine steps."""
+        return self.engine_core.apply_live_config(values)
+
     def run_in_step_gap(self, hook_name: str, payload: Any = None) -> Any:
         """Run a registered live-runtime step-gap hook on the engine core."""
         return self.engine_core.run_in_step_gap(hook_name, payload)

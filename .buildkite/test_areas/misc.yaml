@@ -408,6 +408,7 @@ steps:
     - vllm/v1/
     - tests/plugins_tests/test_live_runtime_registries.py
     - tests/plugins_tests/test_live_runtime_lifecycle.py
+    - tests/plugins_tests/test_live_runtime_config.py
     - tests/v1
     - tests/watermarking
     - examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
@@ -426,6 +427,7 @@ steps:
     - pytest -v -s watermarking
     - pytest -v -s plugins_tests/test_live_runtime_registries.py
     - pytest -v -s plugins_tests/test_live_runtime_lifecycle.py
+    - pytest -v -s plugins_tests/test_live_runtime_config.py
 
 - label: ":nvidia: (H200 MIG 18GB) Extract Hidden States Integration"
   key: extract-hidden-states-integration
