@@ -223,7 +223,7 @@ def sync_cudagraph_and_dp_padding(
         num_tokens_across_dp=num_tokens_across_dp_full,
         uniform_token_count=synced_uniform_token_count,
         max_query_len=synced_max_query_len,
-        eager=False,
+        eager=synced_desc.cg_mode == CUDAGraphMode.NONE,
         num_reqs=int(num_reqs_across_dp.max()),
         skip_drafts=skip_drafts,
     )

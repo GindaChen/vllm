@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import torch
 
+import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cudagraph_pool import capture_pool
 from vllm.config import CUDAGraphMode, VllmConfig
@@ -26,6 +27,21 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import current_stream, weak_ref_tensors
 
 logger = init_logger(__name__)
+
+
+def create_cudagraph(keep_graph: bool) -> tuple[torch.cuda.CUDAGraph, bool]:
+    """Create a `torch.cuda.CUDAGraph`, falling back if `keep_graph` fails."""
+    if not keep_graph:
+        return torch.cuda.CUDAGraph(), False
+    try:
+        return torch.cuda.CUDAGraph(keep_graph=True), True
+    except (TypeError, RuntimeError, NotImplementedError) as exc:
+        logger.debug(
+            "torch.cuda.CUDAGraph(keep_graph=True) unsupported (%s); "
+            "falling back to keep_graph=False.",
+            exc,
+        )
+        return torch.cuda.CUDAGraph(), False
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -139,6 +155,8 @@ class CUDAGraphOptions:
     debug_log_enable: bool = True
     gc_disable: bool = False
     weak_ref_output: bool = True
+    keep_graph: bool = False
+    pre_replay_hook: Callable[[Any, Any], None] | None = None
 
 
 class CUDAGraphWrapper:
@@ -201,6 +219,9 @@ class CUDAGraphWrapper:
         if cudagraph_options is None:
             cudagraph_options = CUDAGraphOptions()
         self.cudagraph_options = cudagraph_options
+        self.pre_replay_hook: Callable[[Any, Any], None] | None = (
+            cudagraph_options.pre_replay_hook
+        )
         # the entries for different batch descriptors that we need to capture
         # cudagraphs for.
         self.concrete_cudagraph_entries: dict[BatchDescriptor, CUDAGraphEntry] = {}
@@ -230,6 +251,18 @@ class CUDAGraphWrapper:
 
     def clear_graphs(self) -> None:
         self.concrete_cudagraph_entries.clear()
+
+    def captured_descriptors(self) -> tuple[BatchDescriptor, ...]:
+        """Return batch descriptors with an active captured CUDA graph."""
+        return tuple(
+            desc
+            for desc, entry in self.concrete_cudagraph_entries.items()
+            if entry.cudagraph is not None
+        )
+
+    def reset_graph(self, batch_descriptor: BatchDescriptor) -> bool:
+        """Drop a single captured descriptor without clearing other buckets."""
+        return self.concrete_cudagraph_entries.pop(batch_descriptor, None) is not None
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any | None:
         if not is_forward_context_available():
@@ -278,7 +311,10 @@ class CUDAGraphWrapper:
                 x.data_ptr() for x in args if isinstance(x, torch.Tensor)
             ]
             entry.input_addresses = input_addresses
-            cudagraph = torch.cuda.CUDAGraph()
+            keep_graph = (
+                self.cudagraph_options.keep_graph or envs.VLLM_ENABLE_LIVE_RUNTIME
+            )
+            cudagraph, used_keep_graph = create_cudagraph(keep_graph)
 
             with ExitStack() as stack:
                 if self.cudagraph_options.gc_disable:
@@ -328,6 +364,9 @@ class CUDAGraphWrapper:
                         # any other cuda graph.
                         output = weak_ref_tensors(output)
 
+            if used_keep_graph:
+                cudagraph.instantiate()
+
             # here we always use weak ref for the output
             # to save memory
             entry.output = weak_ref_tensors(output)
@@ -354,5 +393,7 @@ class CUDAGraphWrapper:
         # Sync offloader before replay - ensures any external dependencies
         # from pre-capture prefetches are satisfied.
         get_offloader().sync_prev_onload()
+        if (hook := self.pre_replay_hook) is not None:
+            hook(batch_descriptor, entry)
         entry.cudagraph.replay()
         return entry.output

@@ -43,6 +43,13 @@ from vllm.multimodal.cache import (
     engine_receiver_cache_from_config,
 )
 from vllm.outputs import RequestError
+from vllm.plugins.live_runtime import (
+    apply_scheduler_live_config,
+    get_quiesce_hooks,
+    get_resume_hooks,
+    get_step_gap_hooks,
+    iter_step_gap_hooks,
+)
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
@@ -275,6 +282,8 @@ class EngineCore:
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
         scheduler_config = vllm_config.scheduler_config
+        self._boot_max_num_seqs = scheduler_config.max_num_seqs
+        self._boot_max_num_batched_tokens = scheduler_config.max_num_batched_tokens
         self.async_scheduling = scheduler_config.async_scheduling
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
         # Steps that scheduled tokens; empty schedule() calls don't count.
@@ -1156,12 +1165,30 @@ class EngineCore:
             reset_connector=reset_connector,
         )
         if level < 1:
-            return pause_future
+            if pause_future is None:
+                if envs.VLLM_ENABLE_LIVE_RUNTIME:
+                    self._run_quiesce_hooks(level)
+                return None
+            level0_future = Future[Any]()
+
+            def pause_level0_complete(f: Future):
+                try:
+                    f.result()
+                    if envs.VLLM_ENABLE_LIVE_RUNTIME:
+                        self._run_quiesce_hooks(level)
+                    level0_future.set_result(None)
+                except Exception as e:
+                    level0_future.set_exception(e)
+
+            pause_future.add_done_callback(pause_level0_complete)
+            return level0_future
 
         # Level 1+: Delegate to executor for GPU memory management
         model_executor = self.model_executor
         if pause_future is None:
             model_executor.sleep(level)
+            if envs.VLLM_ENABLE_LIVE_RUNTIME:
+                self._run_quiesce_hooks(level)
             return None
 
         future = Future[Any]()
@@ -1169,7 +1196,10 @@ class EngineCore:
         def pause_complete(f: Future):
             try:
                 f.result()  # propagate any exception
-                future.set_result(model_executor.sleep(level))
+                res = model_executor.sleep(level)
+                if envs.VLLM_ENABLE_LIVE_RUNTIME:
+                    self._run_quiesce_hooks(level)
+                future.set_result(res)
             except Exception as e:
                 future.set_exception(e)
 
@@ -1191,6 +1221,7 @@ class EngineCore:
             raise RuntimeError(
                 f"Cannot wake up while the checkpoint state is {self._checkpoint_state}"
             )
+        requested_tags = list(tags) if tags is not None else None
         if tags is not None and "scheduling" in tags:
             # Remove "scheduling" from tags if there are other tags to process.
             tags = [t for t in tags if t != "scheduling"]
@@ -1206,7 +1237,100 @@ class EngineCore:
         fully_awake = not self.model_executor.is_sleeping
         if fully_awake:
             self.resume_scheduler()
+            if envs.VLLM_ENABLE_LIVE_RUNTIME:
+                for hook in get_resume_hooks().values():
+                    hook(self, requested_tags)
         return fully_awake
+
+    def _run_quiesce_hooks(self, level: int) -> None:
+        for hook in get_quiesce_hooks().values():
+            hook(self, level)
+
+    def run_in_step_gap(self, hook_name: str, payload: Any = None) -> Any:
+        """Run a registered live-runtime step-gap hook with serializable payload."""
+        if not envs.VLLM_ENABLE_LIVE_RUNTIME:
+            raise RuntimeError(
+                "Live runtime seams are disabled; set VLLM_ENABLE_LIVE_RUNTIME=1."
+            )
+        if not isinstance(hook_name, str):
+            raise TypeError(f"hook_name must be a str, got {type(hook_name).__name__}")
+        hooks = get_step_gap_hooks()
+        if hook_name not in hooks:
+            raise KeyError(f"Unknown live runtime step-gap hook: {hook_name!r}")
+        return hooks[hook_name](self, payload)
+
+    def _drain_batch_queue_if_idle(self) -> None:
+        has_unfinished = getattr(
+            self.scheduler, "has_unfinished_requests", self.scheduler.has_requests
+        )
+        while not has_unfinished() and (
+            self.batch_queue or self.deferred_step is not None
+        ):
+            before = (
+                bool(self.scheduler.has_requests()),
+                self.deferred_step is not None,
+                len(self.batch_queue) if self.batch_queue is not None else 0,
+            )
+            if hasattr(self, "_process_engine_step"):
+                self._process_engine_step()
+            elif callable(getattr(self, "step_fn", None)):
+                _, model_executed = self.step_fn()
+                self.post_step(model_executed)
+            else:
+                break
+            after = (
+                bool(self.scheduler.has_requests()),
+                self.deferred_step is not None,
+                len(self.batch_queue) if self.batch_queue is not None else 0,
+            )
+            if after >= before:
+                break
+
+    def apply_live_config(self, values: dict[str, Any]) -> dict[str, Any]:
+        """Apply bounded scheduler updates between engine steps."""
+        if not envs.VLLM_ENABLE_LIVE_RUNTIME:
+            raise RuntimeError(
+                "Live runtime seams are disabled; set VLLM_ENABLE_LIVE_RUNTIME=1."
+            )
+        self._drain_batch_queue_if_idle()
+        if self.batch_queue or self.deferred_step is not None:
+            raise RuntimeError(
+                "Cannot apply live config while pipeline batches are in flight."
+            )
+        if self.is_scheduler_paused():
+            raise RuntimeError("Cannot apply live config while scheduler is paused.")
+        scheduler_config = self.vllm_config.scheduler_config
+        return apply_scheduler_live_config(
+            self.scheduler,
+            self.vllm_config,
+            values,
+            boot_max_seqs=getattr(
+                self, "_boot_max_num_seqs", scheduler_config.max_num_seqs
+            ),
+            boot_max_batched_tokens=getattr(
+                self,
+                "_boot_max_num_batched_tokens",
+                scheduler_config.max_num_batched_tokens,
+            ),
+        )
+
+    def reset_runtime_state(self, seed: int | None = None) -> bool:
+        """Reset prefix/MM/encoder caches and worker RNG state."""
+        if not envs.VLLM_ENABLE_LIVE_RUNTIME:
+            raise RuntimeError(
+                "Live runtime seams are disabled; set VLLM_ENABLE_LIVE_RUNTIME=1."
+            )
+        self._drain_batch_queue_if_idle()
+        if self.batch_queue or self.deferred_step is not None:
+            raise RuntimeError(
+                "Cannot reset runtime state while pipeline batches are in flight."
+            )
+        prefix_reset = self.reset_prefix_cache(reset_running_requests=False)
+        if self.mm_receiver_cache is not None:
+            self.mm_receiver_cache.clear_cache()
+        self.scheduler.reset_encoder_cache()
+        self.collective_rpc("reset_runtime_state", kwargs={"seed": seed})
+        return prefix_reset
 
     def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
         """Discard KV cache physical memory. Requires a completed pause
@@ -1917,6 +2041,12 @@ class EngineCoreProc(EngineCore):
         while not self.input_queue.empty():
             req = self.input_queue.get_nowait()
             self._handle_client_request(*req)
+
+        if envs.VLLM_ENABLE_LIVE_RUNTIME and (hooks := iter_step_gap_hooks()):
+            for hook in hooks:
+                hook(self, None)
+            if not self._handle_shutdown():
+                raise SystemExit
 
     def execute_dummy_batch(self) -> None:
         records = self.model_executor.execute_dummy_batch()

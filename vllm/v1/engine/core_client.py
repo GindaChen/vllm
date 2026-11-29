@@ -286,6 +286,15 @@ class EngineCoreClient(ABC):
     ) -> list[_R]:
         raise NotImplementedError
 
+    def apply_live_config(self, values: dict[str, Any]) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def run_in_step_gap(self, hook_name: str, payload: Any = None) -> Any:
+        raise NotImplementedError
+
+    def reset_runtime_state(self, seed: int | None = None) -> bool:
+        raise NotImplementedError
+
     def dp_engines_running(self) -> bool:
         """Returns True if data parallel engines are collectively in a
         running state."""
@@ -385,6 +394,15 @@ class EngineCoreClient(ABC):
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
+        raise NotImplementedError
+
+    async def apply_live_config_async(self, values: dict[str, Any]) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def run_in_step_gap_async(self, hook_name: str, payload: Any = None) -> Any:
+        raise NotImplementedError
+
+    async def reset_runtime_state_async(self, seed: int | None = None) -> bool:
         raise NotImplementedError
 
     async def handle_fault(
@@ -530,6 +548,15 @@ class InprocClient(EngineCoreClient):
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
         return self.engine_core.collective_rpc(method, timeout, args, kwargs)
+
+    def apply_live_config(self, values: dict[str, Any]) -> dict[str, Any]:
+        return self.engine_core.apply_live_config(values)
+
+    def run_in_step_gap(self, hook_name: str, payload: Any = None) -> Any:
+        return self.engine_core.run_in_step_gap(hook_name, payload)
+
+    def reset_runtime_state(self, seed: int | None = None) -> bool:
+        return self.engine_core.reset_runtime_state(seed)
 
     def dp_engines_running(self) -> bool:
         return False
@@ -1182,6 +1209,15 @@ class SyncMPClient(MPClient):
     ) -> list[_R]:
         return self.call_utility("collective_rpc", method, timeout, args, kwargs)
 
+    def apply_live_config(self, values: dict[str, Any]) -> dict[str, Any]:
+        return self.call_utility("apply_live_config", values)
+
+    def run_in_step_gap(self, hook_name: str, payload: Any = None) -> Any:
+        return self.call_utility("run_in_step_gap", hook_name, payload)
+
+    def reset_runtime_state(self, seed: int | None = None) -> bool:
+        return self.call_utility("reset_runtime_state", seed)
+
     def save_sharded_state(
         self, path: str, pattern: str | None = None, max_size: int | None = None
     ) -> None:
@@ -1504,6 +1540,15 @@ class AsyncMPClient(MPClient):
         return await self.call_utility_async(
             "collective_rpc", method, timeout, args, kwargs
         )
+
+    async def apply_live_config_async(self, values: dict[str, Any]) -> dict[str, Any]:
+        return await self.call_utility_consensus_async("apply_live_config", values)
+
+    async def run_in_step_gap_async(self, hook_name: str, payload: Any = None) -> Any:
+        return await self.call_utility_async("run_in_step_gap", hook_name, payload)
+
+    async def reset_runtime_state_async(self, seed: int | None = None) -> bool:
+        return all(await self.call_utility_all_async("reset_runtime_state", seed))
 
     async def compute_weight_checksums_async(self) -> list[dict[str, str]]:
         per_engine = await self.call_utility_all_async("compute_weight_checksums")

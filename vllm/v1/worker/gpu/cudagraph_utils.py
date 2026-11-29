@@ -3,7 +3,7 @@
 import gc
 import itertools
 from collections import defaultdict
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from itertools import groupby, product
@@ -13,12 +13,17 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import (
     BreakableCUDAGraphWrapper,
     is_breakable_cudagraph_enabled,
 )
 from vllm.compilation.counter import compilation_counter
-from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
+from vllm.compilation.cuda_graph import (
+    CUDAGraphStat,
+    CUDAGraphWrapper,
+    create_cudagraph,
+)
 from vllm.compilation.cudagraph_pool import (
     capture_outside_cumem_pool,
     capture_pool,
@@ -173,6 +178,7 @@ class CudaGraphManager:
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
         decode_request_sizes: Sequence[int] | None = None,
+        keep_graph: bool | None = None,
     ):
         self.vllm_config = vllm_config
         self.decode_request_sizes = decode_request_sizes
@@ -201,6 +207,10 @@ class CudaGraphManager:
         self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
 
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
+        self.keep_graph: bool = (
+            envs.VLLM_ENABLE_LIVE_RUNTIME if keep_graph is None else keep_graph
+        )
+        self.pre_replay_hook: Callable[[Any, Any], None] | None = None
         self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
         # The stream of the last capture; graphs replayed inside these ones (in
         # their eager breaks) can capture on it to share the pool's free blocks.
@@ -445,6 +455,14 @@ class CudaGraphManager:
         if self.breakable_cg_runner is not None:
             BreakableCUDAGraphWrapper.clear_all_graphs()
 
+    def captured_descriptors(self) -> tuple[BatchExecutionDescriptor, ...]:
+        """Return descriptors with an active captured FULL CUDA graph."""
+        return tuple(self.graphs.keys())
+
+    def reset_graph(self, desc: BatchExecutionDescriptor) -> bool:
+        """Drop a single FULL graph descriptor without clearing other buckets."""
+        return self.graphs.pop(desc, None) is not None
+
     def needs_capture(self) -> bool:
         return len(self._capture_descs) > 0
 
@@ -461,6 +479,7 @@ class CudaGraphManager:
         create_forward_fn: CreateForwardFn,
         progress_bar_desc: str = "Capturing CUDA graphs",
         stream: torch.cuda.Stream | None = None,
+        descriptors: Collection[BatchExecutionDescriptor] | None = None,
     ) -> None:
         """Capture CUDA graphs.
 
@@ -472,8 +491,11 @@ class CudaGraphManager:
                 metadata during warmup.
             progress_bar_desc: Description shown on the capture progress bar.
             stream: Capture on this stream instead of a new one.
+            descriptors: Optional subset of descriptors to capture (for
+                selective recapture after `reset_graph()`).
 
         """
+        target_descs = set(descriptors) if descriptors is not None else None
         with graph_capture(self.device, stream) as context, ExitStack() as stack:
             self.capture_stream = context.stream
             if self.ubatch_runner is not None:
@@ -487,6 +509,10 @@ class CudaGraphManager:
                     continue
 
                 descs = self._capture_descs[mode]
+                if target_descs is not None:
+                    descs = [d for d in descs if d in target_descs]
+                    if not descs:
+                        continue
                 if (
                     mode == CUDAGraphMode.FULL
                     and self._max_full_descs_to_capture is not None
@@ -498,6 +524,8 @@ class CudaGraphManager:
                 if is_global_first_rank():
                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
                 for desc in descs:
+                    if desc.cg_mode == CUDAGraphMode.FULL and desc in self.graphs:
+                        continue
                     # Prepare inputs and get forward function
                     forward_fn = create_forward_fn(desc, warmup=True)
 
@@ -521,10 +549,7 @@ class CudaGraphManager:
                         if desc.cg_mode == CUDAGraphMode.PIECEWISE:
                             forward_fn(CUDAGraphMode.PIECEWISE)
                             continue
-                        assert desc not in self.graphs, (
-                            f"Graph already captured for {desc}"
-                        )
-                        graph = torch.cuda.CUDAGraph()
+                        graph, used_keep_graph = create_cudagraph(self.keep_graph)
                         # Sync offloader's copy stream before capture.
                         # Ensure any pre-capture prefetches from offloader are complete.
                         get_offloader().sync_prev_onload()
@@ -543,6 +568,8 @@ class CudaGraphManager:
                             # forks copy_stream, but wait_prefetch only happens in
                             # the next forward pass.
                             get_offloader().join_after_forward()
+                        if used_keep_graph:
+                            graph.instantiate()
                         if self._capture_mem_samples is not None:
                             torch.accelerator.synchronize()
                             free_after = torch.accelerator.get_memory_info()[0]
@@ -584,7 +611,21 @@ class CudaGraphManager:
                 )
                 n = cdiv(num_tokens, uniform_token_count)
                 if n < len(decode_descs):
-                    candidates = [decode_descs[n], *candidates]
+                    decode_candidate = decode_descs[n]
+                    if (
+                        decode_candidate.cg_mode == CUDAGraphMode.FULL
+                        and decode_candidate not in self.graphs
+                    ):
+                        seen: set[BatchExecutionDescriptor] = {decode_candidate}
+                        fallback = [
+                            d
+                            for d in decode_descs[n + 1 :]
+                            if not (d in seen or seen.add(d))
+                            and (d.cg_mode != CUDAGraphMode.FULL or d in self.graphs)
+                        ]
+                        candidates = [*fallback, *candidates]
+                    else:
+                        candidates = [decode_candidate, *candidates]
             for desc in candidates:
                 if _is_compatible(
                     desc,
@@ -594,7 +635,7 @@ class CudaGraphManager:
                     effective_loras,
                     max_query_len,
                     num_ubatches,
-                ):
+                ) and (desc.cg_mode != CUDAGraphMode.FULL or desc in self.graphs):
                     return desc
         return BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.NONE,
@@ -617,7 +658,10 @@ class CudaGraphManager:
         # cannot see. Without this, replay could overwrite static buffers
         # while those copies are still in flight.
         get_offloader().sync_prev_onload()
-        self.graphs[desc].replay()
+        graph = self.graphs[desc]
+        if (hook := self.pre_replay_hook) is not None:
+            hook(desc, graph)
+        graph.replay()
 
     def init_breakable_cg_runner(
         self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None
@@ -650,6 +694,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
+        keep_graph: bool | None = None,
     ):
         super().__init__(
             vllm_config,
@@ -659,6 +704,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             lora_capture_cases=lora_capture_cases,
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
+            keep_graph=keep_graph,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
@@ -678,6 +724,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         use_aux_hidden_state_outputs: bool = False,
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
+        descriptors: Collection[BatchExecutionDescriptor] | None = None,
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
@@ -868,7 +915,7 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             return forward_fn
 
-        super().capture(create_forward_fn, progress_bar_desc)
+        super().capture(create_forward_fn, progress_bar_desc, descriptors=descriptors)
 
     def run_fullgraph(
         self, desc: BatchExecutionDescriptor

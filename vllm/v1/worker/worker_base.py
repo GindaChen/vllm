@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 import vllm.ir
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer import (
@@ -17,9 +19,11 @@ from vllm.distributed.kv_transfer.kv_connector.utils import get_current_attn_bac
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.cache import worker_receiver_cache_from_config
+from vllm.plugins.live_runtime import get_worker_rpcs
 from vllm.tracing import instrument
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.system_utils import update_environment_variables
+from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.utils import (
     get_supported_kv_cache_layouts,
     record_kv_cache_layout,
@@ -190,6 +194,22 @@ class WorkerBase:
         reset_fn = getattr(self.model_runner, "reset_mm_cache", None)
         if callable(reset_fn):
             reset_fn()
+
+    def reset_runtime_state(self, seed: int | None = None) -> None:
+        """Reset multimodal/encoder caches and reseed RNG state."""
+        if not envs.VLLM_ENABLE_LIVE_RUNTIME:
+            raise RuntimeError(
+                "Live runtime seams are disabled; set VLLM_ENABLE_LIVE_RUNTIME=1."
+            )
+        self.reset_mm_cache()
+        reset_encoder_fn = getattr(self, "reset_encoder_cache", None)
+        if callable(reset_encoder_fn):
+            reset_encoder_fn()
+        target_seed = self.model_config.seed if seed is None else seed
+        set_random_seed(
+            target_seed,
+            data_parallel_index=self.parallel_config.data_parallel_index,
+        )
 
     def release_late_interaction_query_cache(self, query_keys: list[str]) -> None:
         release_fn = getattr(
@@ -393,6 +413,26 @@ class WorkerWrapperBase:
             # To make vLLM config available during worker initialization
             self.worker = worker_class(**kwargs)
             self._worker_extension_cls = worker_extension_cls
+            if envs.VLLM_ENABLE_LIVE_RUNTIME:
+                self._bind_live_runtime_rpcs()
+
+    def _bind_live_runtime_rpcs(self) -> None:
+        wrapper_type = type(self)
+        for name, handler in get_worker_rpcs().items():
+            if not name.isidentifier() or name.startswith("__"):
+                raise ValueError(f"Invalid live runtime worker RPC name: {name!r}")
+            if name in self.__dict__ or hasattr(wrapper_type, name):
+                raise ValueError(
+                    f"WorkerWrapperBase already has an attribute {name!r}, "
+                    "which conflicts with live runtime worker RPC."
+                )
+            if hasattr(self.worker, name):
+                raise ValueError(
+                    f"Worker {type(self.worker).__name__} already has an "
+                    f"attribute {name!r}, which conflicts with live runtime "
+                    "worker RPC."
+                )
+            setattr(self.worker, name, partial(handler, self.worker))
 
     def initialize_from_config(self, kv_cache_configs: list[Any]) -> None:
         kv_cache_config = kv_cache_configs[self.global_rank]
@@ -441,3 +481,12 @@ class WorkerWrapperBase:
             mm_receiver_cache.clear_cache()
 
         self.worker.reset_mm_cache()
+
+    def reset_runtime_state(self, seed: int | None = None) -> None:
+        if not envs.VLLM_ENABLE_LIVE_RUNTIME:
+            raise RuntimeError(
+                "Live runtime seams are disabled; set VLLM_ENABLE_LIVE_RUNTIME=1."
+            )
+        if self.mm_receiver_cache is not None:
+            self.mm_receiver_cache.clear_cache()
+        self.worker.reset_runtime_state(seed=seed)
