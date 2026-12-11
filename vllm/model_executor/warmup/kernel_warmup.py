@@ -491,12 +491,25 @@ def _run_flashinfer_autotune_dummy_runs(
                 randomize_inputs=True,
                 **dummy_run_kwargs,
             )
-            if (
-                sample_hidden_states is not None
-                and getattr(runner, "pooling_runner", None) is None
-            ):
-                runner._dummy_sampler_run(sample_hidden_states)
             autotune_indexer_wq_b(runner.get_model(), max_tuning_tokens)
+
+        if (
+            sample_hidden_states is not None
+            and getattr(runner, "pooling_runner", None) is None
+        ):
+            # Speculative verification can score multiple positions per request.
+            max_sampling_rows = min(
+                max_tuning_tokens,
+                max(
+                    sample_hidden_states.shape[0],
+                    runner.max_num_reqs * runner.decode_query_len,
+                ),
+            )
+            sampler_buckets = fi_utils.flashinfer_get_hybrid_num_tokens_buckets(
+                max_sampling_rows
+            )
+            with fi_utils.autotune(tuning_buckets=sampler_buckets, round_up=True):
+                runner._dummy_sampler_run(sample_hidden_states)
 
 
 def _autotune_cache_fingerprint(path: Path) -> tuple[str, int] | None:

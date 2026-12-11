@@ -427,60 +427,69 @@ def test_flashinfer_autotune_buckets_cover_drafter_tokens():
 
 
 @pytest.mark.parametrize(
-    ("is_last_pp_rank", "is_pooling", "expect_sampler_call"),
+    ("is_last_pp_rank", "is_pooling", "max_reqs", "query_len", "sampler_max"),
     [
-        (True, False, True),
-        (True, True, False),
-        (False, False, False),
+        (True, False, 8, 1, 8),
+        (True, False, 8, 4, 32),
+        (True, False, 64, 4, 128),
+        (True, True, 8, 1, None),
+        (False, False, 8, 1, None),
     ],
 )
 def test_flashinfer_autotune_runs_dummy_sampler_for_lm_head(
     is_last_pp_rank: bool,
     is_pooling: bool,
-    expect_sampler_call: bool,
-):
-    """Ensure compute_logits (via _dummy_sampler_run) runs inside autotune."""
+    max_reqs: int,
+    query_len: int,
+    sampler_max: int | None,
+) -> None:
+    """Keep sampler and prefill buckets independent, including verification."""
     runner = _make_runner([])
+    runner.max_num_reqs = max_reqs
+    runner.decode_query_len = query_len
     hidden = torch.zeros((4, 8)) if is_last_pp_rank else None
     sample_hidden = torch.zeros((2, 8)) if is_last_pp_rank else None
     runner._dummy_run.return_value = (hidden, sample_hidden)
     runner.pooling_runner = object() if is_pooling else None
 
-    in_autotune = False
-    observed_in_autotune: list[bool] = []
+    active_buckets = None
+    observed_buckets = []
+    with_buckets = []
 
     @contextmanager
-    def fake_autotune(**kwargs):
-        nonlocal in_autotune
-        in_autotune = True
+    def fake_autotune(*, tuning_buckets, round_up):
+        assert round_up
+        nonlocal active_buckets
+        previous, active_buckets = active_buckets, tuning_buckets
+        with_buckets.append(tuning_buckets)
         try:
             yield
         finally:
-            in_autotune = False
+            active_buckets = previous
 
-    runner._dummy_sampler_run.side_effect = lambda hs: observed_in_autotune.append(
-        in_autotune
+    runner._dummy_sampler_run.side_effect = lambda _: observed_buckets.append(
+        active_buckets
     )
-
     with (
         patch(
-            "vllm.model_executor.warmup.kernel_warmup."
-            "_flashinfer_autotune_token_counts",
+            "vllm.model_executor.warmup.kernel_warmup._flashinfer_autotune_token_counts",
             return_value=(128,),
         ),
         patch(
             "vllm.utils.flashinfer.flashinfer_get_hybrid_num_tokens_buckets",
-            return_value=(1, 2, 4, 8, 16, 32, 64, 128),
+            side_effect=lambda n: (1, n),
         ),
         patch("vllm.utils.flashinfer.autotune", side_effect=fake_autotune),
     ):
         _run_flashinfer_autotune_dummy_runs(runner)
 
-    if expect_sampler_call:
-        runner._dummy_sampler_run.assert_called_once_with(sample_hidden)
-        assert observed_in_autotune == [True]
-    else:
+    if sampler_max is None:
         runner._dummy_sampler_run.assert_not_called()
+        assert with_buckets == [(1, 128)]
+    else:
+        runner._dummy_sampler_run.assert_called_once_with(sample_hidden)
+        assert with_buckets == [(1, 128), (1, sampler_max)]
+        assert observed_buckets == [(1, sampler_max)]
 
 
 class _AutotuneGroup:
